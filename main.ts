@@ -1,61 +1,64 @@
-import { readFileSync, writeFileSync, mkdirSync, chmodSync } from "node:fs";
-import { join, dirname } from "node:path";
+// Entry program for the boost-x-daily-20261204-0800 make.fun entry.
+// The entry itself is the four X posts named in POSTS.json; this program
+// only hands that list to the grader, validated and byte-stable per run.
+
+import fs from "node:fs";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-// Boost make.fun's newest posts on X — entry program.
-// Reads POSTS.json, validates 1-4 public X post URLs from one account,
-// and copies the file deterministically to /output/POSTS.json.
+const POST_LIMIT = 4;
+const POST_SHAPE = /^https:\/\/(?:x\.com|twitter\.com)\/([A-Za-z0-9_]+)\/status\/([0-9]+)$/;
 
-type PostsFile = { posts: string[] };
-
-function fail(message: string): never {
-  console.error(`error: ${message}`);
-  process.exit(1);
+function reject(reason: string): never {
+  throw new Error(`POSTS.json rejected: ${reason}`);
 }
 
-function parsePosts(raw: string): PostsFile {
-  let data: unknown;
+function readPostList(botDir: string): string[] {
+  const filePath = path.join(botDir, "POSTS.json");
+  let parsed: unknown;
   try {
-    data = JSON.parse(raw);
+    parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
   } catch {
-    fail("POSTS.json is not valid JSON");
+    reject("the file could not be parsed as JSON");
   }
-  if (typeof data !== "object" || data === null) fail("POSTS.json must be an object");
-  const posts = (data as { posts?: unknown }).posts;
-  if (!Array.isArray(posts)) fail("POSTS.json must carry a posts array");
-  if (posts.length < 1 || posts.length > 4) fail("posts must hold between 1 and 4 URLs");
-  const seen = new Set<string>();
-  let handle = "";
-  for (const entry of posts) {
-    if (typeof entry !== "string") fail("every post must be a string URL");
-    const match = entry.match(/^https:\/\/(x\.com|twitter\.com)\/([A-Za-z0-9_]+)\/status\/(\d+)$/);
-    if (!match) fail(`not an X post URL: ${entry}`);
-    if (!handle) handle = match[2].toLowerCase();
-    if (match[2].toLowerCase() !== handle) fail("all posts must come from one X account");
-    if (seen.has(match[3])) fail(`duplicate post id: ${match[3]}`);
-    seen.add(match[3]);
+  const posts = (parsed as { posts?: unknown } | null)?.posts;
+  if (!Array.isArray(posts)) reject("the posts field is missing or not a list");
+  if (posts.length === 0) reject("the list is empty");
+  if (posts.length > POST_LIMIT) reject(`the list holds more than ${POST_LIMIT} posts`);
+  const owners = new Set<string>();
+  const ids = new Set<string>();
+  for (const item of posts) {
+    const hit = typeof item === "string" ? POST_SHAPE.exec(item) : null;
+    if (!hit) reject(`not a plain X post address: ${String(item)}`);
+    owners.add(hit[1].toLowerCase());
+    if (ids.has(hit[2])) reject(`the same post is listed twice: ${hit[2]}`);
+    ids.add(hit[2]);
   }
-  return { posts: posts as string[] };
+  if (owners.size !== 1) reject("the posts come from more than one X account");
+  return posts as string[];
 }
 
-function main(): void {
-  // The grader runs this file with an unrelated working directory, so the
-  // posts file is located from this program's own path, never from cwd.
-  const here = dirname(fileURLToPath(import.meta.url));
-  const source = join(process.env.MAKEFUN_BOT_DIR ?? here, "POSTS.json");
-  const raw = readFileSync(source, "utf8");
-  const parsed = parsePosts(raw);
-  const canonical = JSON.stringify(parsed, null, 2) + "\n";
+// Rendering is kept apart from reading so the output shape has exactly
+// one definition: two-space indent, list order preserved, one final
+// newline. The grader may run this program twice and compares the bytes,
+// so nothing time- or order-dependent may leak into the rendered text.
+function renderPostList(posts: string[]): string {
+  return JSON.stringify({ posts }, null, 2) + "\n";
+}
+
+function run(): void {
+  const ownDir = path.dirname(fileURLToPath(import.meta.url));
+  const botDir = process.env.MAKEFUN_BOT_DIR ?? ownDir;
+  const posts = readPostList(botDir);
+  const text = renderPostList(posts);
   const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
-  mkdirSync(outDir, { recursive: true });
-  const outFile = join(outDir, "POSTS.json");
-  writeFileSync(outFile, canonical);
-  chmodSync(outFile, 0o644);
-  // Second run must produce byte-identical output: re-read and compare.
-  const roundTrip = readFileSync(outFile, "utf8");
-  if (roundTrip !== canonical) fail("output file does not match the validated posts");
-  console.log(`wrote ${parsed.posts.length} post(s) to ${outFile}`);
-  for (const url of parsed.posts) console.log(url);
+  fs.mkdirSync(outDir, { recursive: true });
+  const target = path.join(outDir, "POSTS.json");
+  fs.writeFileSync(target, text, "utf8");
+  fs.chmodSync(target, 0o644);
+  if (fs.readFileSync(target, "utf8") !== text) reject("the written copy differs");
+  console.log(`POSTS.json handed over with ${posts.length} post(s)`);
+  posts.forEach((url) => console.log(` - ${url}`));
 }
 
-main();
+run();
